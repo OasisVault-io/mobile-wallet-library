@@ -12,6 +12,13 @@ import {
 import { HDKey } from "@scure/bip32";
 import * as bitcoin from "bitcoinjs-lib-v7";
 import { Buffer } from "buffer";
+import { ecdsaVerify } from "secp256k1";
+import {
+  sameKeyOrigin,
+  verifyBitcoinMultisigPayment,
+  type BitcoinMultisigApproval,
+  type BitcoinMultisigKeyOrigin,
+} from "../bitcoin-multisig";
 import { BITCOIN_MAINNET_DERIVATION_PATH } from "../constants";
 import { byteArrayToHexString } from "../crypto";
 import type { LedgerActionOptions } from "./ledger";
@@ -50,12 +57,10 @@ export type LedgerBitcoinTransactionParams = {
     /** Ledger wallet policy template. */
     policy: string;
     /** All signers referenced by the wallet policy. */
-    signers: {
-      baseDerivationPath: string;
-      masterFingerprint: string;
-      extendedPublicKey: string;
-    }[];
+    signers: readonly BitcoinMultisigKeyOrigin[];
   };
+  /** Required by callers approving a rotated Bitcoin multisig payment. */
+  multisig?: BitcoinMultisigApproval;
 };
 
 type LedgerBitcoinSignature = {
@@ -92,6 +97,123 @@ type LedgerBitcoinClientOptions = {
   normalizeDerivationPath: (derivationPath: string) => string;
   waitForLedgerAction: WaitForLedgerAction;
 };
+
+type Derivation = NonNullable<bitcoin.Psbt["data"]["inputs"][number]["bip32Derivation"]>[number];
+
+function missingDerivations(existing: Derivation[] = [], expected: Derivation[]) {
+  for (const actual of existing) {
+    if (
+      !expected.some(
+        (key) =>
+          Buffer.compare(actual.pubkey, key.pubkey) === 0 &&
+          Buffer.compare(actual.masterFingerprint, key.masterFingerprint) === 0 &&
+          actual.path === key.path,
+      )
+    ) {
+      throw new Error("Ledger PSBT derivation metadata does not match the approved vault policy");
+    }
+  }
+  return expected.filter(
+    (key) => !existing.some((actual) => Buffer.compare(actual.pubkey, key.pubkey) === 0),
+  );
+}
+
+function prepareMultisigDevicePsbt(
+  psbtHex: string,
+  paths: string[],
+  signer: BitcoinSigner,
+  wallet: LedgerBitcoinTransactionParams["wallet"],
+  approval: BitcoinMultisigApproval,
+) {
+  const keyRefs = approval.signers.map((_, index) => `@${index}/**`).join(",");
+  const policy = `sh(wsh(sortedmulti(${approval.threshold},${keyRefs})))`;
+  const signerIndex = approval.signers.findIndex((key) => sameKeyOrigin(key, signer));
+  if (
+    signerIndex < 0 ||
+    wallet.policy !== policy ||
+    wallet.signers.length !== approval.signers.length ||
+    !wallet.signers.every((key, index) => sameKeyOrigin(key, approval.signers[index]!))
+  ) {
+    throw new Error("Ledger policy does not match the approved Bitcoin multisig vault");
+  }
+
+  const psbt = bitcoin.Psbt.fromHex(psbtHex);
+  const { inputs, change } = verifyBitcoinMultisigPayment(psbt, paths, approval);
+  const devicePsbt = psbt.clone();
+  inputs.forEach(({ derivations, previousTransaction }, index) => {
+    const input = devicePsbt.data.inputs[index]!;
+    devicePsbt.updateInput(index, {
+      bip32Derivation: missingDerivations(input.bip32Derivation, derivations),
+      ...(!input.nonWitnessUtxo && { nonWitnessUtxo: previousTransaction }),
+    });
+  });
+
+  const recipient = devicePsbt.data.outputs[0]!;
+  if (recipient.bip32Derivation?.length || recipient.redeemScript || recipient.witnessScript) {
+    throw new Error("Unexpected Ledger recipient derivation metadata");
+  }
+  if (change) {
+    const output = devicePsbt.data.outputs[1]!;
+    if (
+      (output.redeemScript && Buffer.compare(output.redeemScript, change.witnessProgram) !== 0) ||
+      (output.witnessScript && Buffer.compare(output.witnessScript, change.witnessScript) !== 0)
+    ) {
+      throw new Error("Ledger change scripts do not match the approved vault policy");
+    }
+    devicePsbt.updateOutput(1, {
+      bip32Derivation: missingDerivations(output.bip32Derivation, change.derivations),
+      ...(!output.redeemScript && { redeemScript: change.witnessProgram }),
+      ...(!output.witnessScript && { witnessScript: change.witnessScript }),
+    });
+  }
+
+  return {
+    psbt,
+    devicePsbt,
+    pubkeys: inputs.map(({ derivations }) => derivations[signerIndex]!.pubkey),
+    change: change && {
+      address: bitcoin.address.fromOutputScript(change.script),
+      index: Number(approval.changePath!.slice(2)),
+      internal: approval.changePath!.startsWith("1/"),
+    },
+  };
+}
+
+function applyVerifiedMultisigSignatures(
+  psbt: bitcoin.Psbt,
+  pubkeys: Uint8Array[],
+  signatures: LedgerPsbtSignature[],
+) {
+  if (signatures.length !== psbt.inputCount) {
+    throw new Error("Ledger did not return one signature per Bitcoin multisig input");
+  }
+  const signedInputs = new Set<number>();
+  for (const { inputIndex, pubkey, signature, tapleafHash } of signatures) {
+    const expected = pubkeys[inputIndex];
+    if (
+      !expected ||
+      signedInputs.has(inputIndex) ||
+      !pubkey ||
+      !signature ||
+      tapleafHash ||
+      Buffer.compare(pubkey, expected) !== 0 ||
+      bitcoin.script.signature.decode(signature).hashType !== bitcoin.Transaction.SIGHASH_ALL
+    ) {
+      throw new Error("Unexpected Ledger Bitcoin multisig signature");
+    }
+    psbt.updateInput(inputIndex, { partialSig: [{ pubkey, signature }] });
+    if (
+      !psbt.validateSignaturesOfInput(
+        inputIndex,
+        (key, message, sig) => ecdsaVerify(sig, message, key),
+        expected,
+      )
+    ) {
+      throw new Error("Invalid Ledger Bitcoin multisig signature");
+    }
+    signedInputs.add(inputIndex);
+  }
+}
 
 /** Creates the Ledger Bitcoin client used by the public Ledger service. */
 export const createLedgerBitcoinClient = ({
@@ -215,33 +337,61 @@ export const createLedgerBitcoinClient = ({
     },
 
     signTransaction: async (
-      { transaction: { psbtHex, derivationPaths }, signer, wallet }: LedgerBitcoinTransactionParams,
+      {
+        transaction: { psbtHex, derivationPaths },
+        signer,
+        wallet,
+        multisig,
+      }: LedgerBitcoinTransactionParams,
       options: LedgerActionOptions = {},
     ) => {
       if (!derivationPaths || !signer) {
         throw new Error("Bitcoin derivation paths are required");
       }
 
-      const signerInfo = wallet.signers.map((walletSigner) => {
-        const path = walletSigner.baseDerivationPath.replace("m/", "");
+      const paths = derivationPaths.split(",");
+      const verified =
+        multisig === undefined
+          ? undefined
+          : prepareMultisigDevicePsbt(psbtHex, paths, signer, wallet, multisig);
+      const psbt =
+        verified?.devicePsbt ?? buildDevicePsbt({ psbtHex, derivationPaths: paths, signer });
 
-        return `[${walletSigner.masterFingerprint}/${path}]${walletSigner.extendedPublicKey}`;
+      const signerInfo = wallet.signers.map((walletSigner) => {
+        const path = walletSigner.baseDerivationPath.replace(/^m(?:\/|$)/, "");
+        const origin = path
+          ? `${walletSigner.masterFingerprint}/${path}`
+          : walletSigner.masterFingerprint;
+        return `[${origin}]${walletSigner.extendedPublicKey}`;
       });
 
       const multisigPolicy = new WalletPolicy(cleanLabel(wallet.label), wallet.policy, signerInfo);
 
       const ledgerWallet = await registerWallet(multisigPolicy, options);
-      const psbt = buildDevicePsbt({
-        psbtHex,
-        derivationPaths: derivationPaths.split(","),
-        signer,
-      });
-
       const ledgerSigner = createSigner();
+      if (verified?.change) {
+        const { address } = await waitForLedgerAction(
+          ledgerSigner.getWalletAddress(ledgerWallet, verified.change.index, {
+            checkOnDevice: true,
+            change: verified.change.internal,
+          }),
+          options,
+        );
+        if (address !== verified.change.address) {
+          throw new Error(
+            "Ledger change address does not match the approved Bitcoin multisig vault",
+          );
+        }
+      }
       const signatures = await waitForLedgerAction<LedgerPsbtSignature[]>(
         ledgerSigner.signPsbt(ledgerWallet, psbt.toBase64()),
         options,
       );
+
+      if (verified) {
+        applyVerifiedMultisigSignatures(verified.psbt, verified.pubkeys, signatures);
+        return verified.psbt.toHex();
+      }
 
       signatures.forEach((signature) => {
         if (!signature.pubkey || !signature.signature) {

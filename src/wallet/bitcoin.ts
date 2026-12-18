@@ -3,6 +3,11 @@ import { HDKey } from "@scure/bip32";
 import * as bip39 from "@scure/bip39";
 import * as bitcoin from "bitcoinjs-lib-v7";
 import { signMessage as signBitcoinMessage } from "../bitcoin";
+import {
+  sameKeyOrigin,
+  verifyBitcoinMultisigPayment,
+  type BitcoinMultisigApproval,
+} from "../bitcoin-multisig";
 import type {
   BitcoinGetChildOptions,
   BitcoinGetExtendedPublicKeyOptions,
@@ -46,9 +51,11 @@ class BitcoinWallet {
   public async signTransaction({
     transaction,
     baseDerivationPath,
+    multisig,
   }: {
     transaction: BitcoinTransactionToSign;
     baseDerivationPath: string;
+    multisig?: BitcoinMultisigApproval;
   }) {
     const network = bitcoin.networks.bitcoin;
 
@@ -56,6 +63,17 @@ class BitcoinWallet {
     const subPaths = Array.isArray(transaction.derivationPaths)
       ? transaction.derivationPaths
       : transaction.derivationPaths.split(",");
+    if (multisig !== undefined) {
+      const origin = {
+        baseDerivationPath,
+        masterFingerprint: this._master.fingerprint.toString(16).padStart(8, "0"),
+        extendedPublicKey: this._master.derive(baseDerivationPath).publicExtendedKey,
+      };
+      if (!multisig.signers.some((signer) => sameKeyOrigin(signer, origin))) {
+        throw new Error("Mobile signer is outside the approved Bitcoin multisig policy");
+      }
+      verifyBitcoinMultisigPayment(psbt, subPaths, multisig);
+    }
     const fullPaths = subPaths.map((subPath) =>
       resolveDerivationPath(baseDerivationPath, subPath.trim()),
     );
@@ -109,6 +127,7 @@ const createBitcoinMobileWalletHandle = (wallet: BitcoinWallet): BitcoinMobileWa
     psbtHex,
     inputDerivationPaths,
     baseDerivationPath = BITCOIN_MAINNET_DERIVATION_PATH,
+    multisig,
   }: BitcoinSignPsbtOptions) =>
     wallet.signTransaction({
       transaction: {
@@ -116,6 +135,7 @@ const createBitcoinMobileWalletHandle = (wallet: BitcoinWallet): BitcoinMobileWa
         derivationPaths: inputDerivationPaths,
       },
       baseDerivationPath,
+      multisig,
     }),
   getChild: ({ derivationPath = BITCOIN_MAINNET_DERIVATION_PATH }: BitcoinGetChildOptions = {}) =>
     wallet.getChild(derivationPath),
