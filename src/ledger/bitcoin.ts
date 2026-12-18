@@ -148,19 +148,24 @@ function prepareMultisigDevicePsbt(
     });
   });
 
-  const recipient = devicePsbt.data.outputs[0]!;
-  if (recipient.bip32Derivation?.length || recipient.redeemScript || recipient.witnessScript) {
-    throw new Error("Unexpected Ledger recipient derivation metadata");
+  if (
+    devicePsbt.data.outputs.some(
+      (output, index) =>
+        index !== change?.outputIndex &&
+        (output.bip32Derivation?.length || output.redeemScript || output.witnessScript),
+    )
+  ) {
+    throw new Error("Unexpected Ledger derivation metadata for a non-change output");
   }
   if (change) {
-    const output = devicePsbt.data.outputs[1]!;
+    const output = devicePsbt.data.outputs[change.outputIndex]!;
     if (
       (output.redeemScript && Buffer.compare(output.redeemScript, change.witnessProgram) !== 0) ||
       (output.witnessScript && Buffer.compare(output.witnessScript, change.witnessScript) !== 0)
     ) {
       throw new Error("Ledger change scripts do not match the approved vault policy");
     }
-    devicePsbt.updateOutput(1, {
+    devicePsbt.updateOutput(change.outputIndex, {
       bip32Derivation: missingDerivations(output.bip32Derivation, change.derivations),
       ...(!output.redeemScript && { redeemScript: change.witnessProgram }),
       ...(!output.witnessScript && { witnessScript: change.witnessScript }),
@@ -179,7 +184,7 @@ function prepareMultisigDevicePsbt(
   };
 }
 
-function applyVerifiedMultisigSignatures(
+function verifyMultisigSignatures(
   psbt: bitcoin.Psbt,
   pubkeys: Uint8Array[],
   signatures: LedgerPsbtSignature[],
@@ -188,7 +193,7 @@ function applyVerifiedMultisigSignatures(
     throw new Error("Ledger did not return one signature per Bitcoin multisig input");
   }
   const signedInputs = new Set<number>();
-  for (const { inputIndex, pubkey, signature, tapleafHash } of signatures) {
+  return signatures.map(({ inputIndex, pubkey, signature, tapleafHash }) => {
     const expected = pubkeys[inputIndex];
     if (
       !expected ||
@@ -201,7 +206,8 @@ function applyVerifiedMultisigSignatures(
     ) {
       throw new Error("Unexpected Ledger Bitcoin multisig signature");
     }
-    psbt.updateInput(inputIndex, { partialSig: [{ pubkey, signature }] });
+    const partialSig = [{ pubkey, signature }];
+    psbt.updateInput(inputIndex, { partialSig });
     if (
       !psbt.validateSignaturesOfInput(
         inputIndex,
@@ -212,7 +218,8 @@ function applyVerifiedMultisigSignatures(
       throw new Error("Invalid Ledger Bitcoin multisig signature");
     }
     signedInputs.add(inputIndex);
-  }
+    return { inputIndex, partialSig };
+  });
 }
 
 /** Creates the Ledger Bitcoin client used by the public Ledger service. */
@@ -389,8 +396,16 @@ export const createLedgerBitcoinClient = ({
       );
 
       if (verified) {
-        applyVerifiedMultisigSignatures(verified.psbt, verified.pubkeys, signatures);
-        return verified.psbt.toHex();
+        const validated = verifyMultisigSignatures(
+          verified.devicePsbt,
+          verified.pubkeys,
+          signatures,
+        );
+        const submission = verified.psbt.clone();
+        for (const { inputIndex, partialSig } of validated) {
+          submission.updateInput(inputIndex, { partialSig });
+        }
+        return submission.toHex();
       }
 
       signatures.forEach((signature) => {
