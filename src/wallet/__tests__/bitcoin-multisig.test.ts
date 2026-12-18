@@ -7,6 +7,7 @@ import {
   mnemonics,
   multisigCases,
   multisigFixture,
+  multisigSwapFixture,
 } from "../../__fixtures__/bitcoin-multisig";
 import { createMobileWallet } from "../wallet";
 
@@ -124,6 +125,57 @@ it.each([
       psbtHex: psbt.toHex(),
       inputDerivationPaths: paths,
       multisig,
+    }),
+  ).rejects.toThrow(/Bitcoin multisig/);
+});
+
+it.each([
+  { name: "with a non-first deposit and change", options: {} },
+  { name: "without a memo", options: { includeMemo: false } },
+  { name: "without change", options: { includeChange: false } },
+])("signs an approved Bitcoin source swap $name and preserves its outputs", async ({ options }) => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const { psbt, multisig } = multisigSwapFixture(options);
+  const signedHex = await wallet.signPsbt({
+    psbtHex: psbt.toHex(),
+    inputDerivationPaths: "1/3,0/15",
+    multisig,
+  });
+
+  const original = BackendPsbt.fromHex(psbt.toHex());
+  const signed = BackendPsbt.fromHex(signedHex);
+  expect(signed.txOutputs).toEqual(original.txOutputs);
+  expect(signed.data.outputs).toEqual(original.data.outputs);
+  expect(
+    signed.validateSignaturesOfAllInputs((key, hash, sig) => ecdsaVerify(sig, hash, key)),
+  ).toBe(true);
+});
+
+it.each([
+  { name: "an unexpected memo", options: {}, swap: {} },
+  { name: "a mismatched memo", options: {}, swap: { memo: "=|lifideadbeef" } },
+  { name: "a missing memo", options: { includeMemo: false }, swap: { memo: "=|lifi0123abc" } },
+  {
+    name: "a non-tracking memo",
+    options: { memo: "recipient=example" },
+    swap: { memo: "recipient=example" },
+  },
+  { name: "a value-bearing memo", options: { memoValue: 1n }, swap: { memo: "=|lifi0123abc" } },
+  { name: "duplicate memos", options: { duplicateMemo: true }, swap: { memo: "=|lifi0123abc" } },
+  {
+    name: "duplicate deposits",
+    options: { duplicateRecipient: true },
+    swap: { memo: "=|lifi0123abc" },
+  },
+  { name: "swap layout in an ordinary payment", options: {}, swap: undefined },
+])("rejects $name", async ({ options, swap }) => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const { psbt, multisig } = multisigSwapFixture(options);
+  await expect(
+    wallet.signPsbt({
+      psbtHex: psbt.toHex(),
+      inputDerivationPaths: "1/3,0/15",
+      multisig: { ...multisig, swap },
     }),
   ).rejects.toThrow(/Bitcoin multisig/);
 });

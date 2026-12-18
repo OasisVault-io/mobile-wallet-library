@@ -8,6 +8,7 @@ import {
   fixtureKey,
   multisigCases,
   multisigFixture,
+  multisigSwapFixture,
   signFixtureInput,
 } from "../../__fixtures__/bitcoin-multisig";
 import { createLedgerBitcoinClient } from "../bitcoin";
@@ -288,8 +289,10 @@ describe("createLedgerBitcoinClient", () => {
     );
   });
 
-  function multisigParams(paths: string[], changePath?: string) {
-    const { psbt, multisig } = multisigFixture(paths, changePath);
+  function multisigParams(paths: string[], changePath?: string, isSwap = false) {
+    const { psbt, multisig } = isSwap
+      ? multisigSwapFixture({ changePath })
+      : multisigFixture(paths, changePath);
     return {
       transaction: { psbtHex: psbt.toHex(), derivationPaths: paths.join(",") },
       signer: { ...multisig.signers[0]!, id: "signer", signerId: "ledger", policyHmac: null },
@@ -302,13 +305,25 @@ describe("createLedgerBitcoinClient", () => {
     };
   }
 
-  it.each(multisigCases)(
-    "prepares Ledger review metadata and assembles a quorum for $name",
-    async ({ paths, changePath }) => {
+  it.each([
+    ...multisigCases.map((entry) => ({ ...entry, isSwap: false, changeIndex: 1 })),
+    {
+      name: "swap with a non-first deposit",
+      paths: ["1/3", "0/15"],
+      changePath: "1/4",
+      isSwap: true,
+      changeIndex: 0,
+    },
+  ])(
+    "preserves the submitted proposal maps and assembles a Ledger quorum for $name",
+    async ({ paths, changePath, isSwap, changeIndex }) => {
       const { client } = createClient();
-      const params = multisigParams(paths, changePath);
+      const params = multisigParams(paths, changePath, isSwap);
+      const proposal = bitcoin.Psbt.fromHex(params.transaction.psbtHex);
+      if (isSwap) signFixtureInput(proposal, 1, 0, paths[0]!);
+      params.transaction.psbtHex = proposal.toHex();
       const registeredWallet = { id: "registered-wallet" };
-      const changeAddress = bitcoin.Psbt.fromHex(params.transaction.psbtHex).txOutputs[1]?.address;
+      const changeAddress = proposal.txOutputs[changeIndex]?.address;
       signerMocks.signer.getWalletAddress.mockReturnValue({ output: { address: changeAddress } });
       signerMocks.signer.registerWallet.mockReturnValue({ output: registeredWallet });
       signerMocks.signer.signPsbt.mockImplementation((_wallet, payload: string) => {
@@ -316,7 +331,8 @@ describe("createLedgerBitcoinClient", () => {
         return {
           output: paths.map((path, inputIndex) => {
             signFixtureInput(devicePsbt, 0, inputIndex, path);
-            return { inputIndex, ...devicePsbt.data.inputs[inputIndex]!.partialSig![0] };
+            const signature = devicePsbt.data.inputs[inputIndex]!.partialSig!.at(-1)!;
+            return { inputIndex, ...signature };
           }),
         };
       });
@@ -342,13 +358,34 @@ describe("createLedgerBitcoinClient", () => {
         devicePsbt.data.outputs.map(({ bip32Derivation }) =>
           bip32Derivation?.map(({ path }) => path),
         ),
-      ).toEqual(changePath ? [undefined, Array(3).fill(`m/49'/0'/0'/${changePath}`)] : [undefined]);
-
-      const cosigner = bitcoin.Psbt.fromHex(params.transaction.psbtHex);
-      paths.forEach((path, index) => signFixtureInput(cosigner, 1, index, path));
-      const signed = LedgerPeerPsbt.fromHex(result).combine(
-        LedgerPeerPsbt.fromHex(cosigner.toHex()),
+      ).toEqual(
+        proposal.txOutputs.map((_, index) =>
+          changePath && index === changeIndex
+            ? Array(3).fill(`m/49'/0'/0'/${changePath}`)
+            : undefined,
+        ),
       );
+
+      const original = LedgerPeerPsbt.fromHex(params.transaction.psbtHex);
+      const submitted = LedgerPeerPsbt.fromHex(result);
+      expect(submitted.data.outputs).toEqual(original.data.outputs);
+      expect(submitted.txOutputs).toEqual(original.txOutputs);
+      expect(submitted.data.inputs.map(({ partialSig: _partialSig, ...input }) => input)).toEqual(
+        original.data.inputs.map(({ partialSig: _partialSig, ...input }) => input),
+      );
+      expect(
+        submitted.data.inputs.map(({ partialSig }) => partialSig?.map(({ pubkey }) => pubkey)),
+      ).toEqual(
+        paths.map((path, index) => [
+          ...(original.data.inputs[index]!.partialSig ?? []).map(({ pubkey }) => pubkey),
+          Buffer.from(fixtureKey(0, path).publicKey!),
+        ]),
+      );
+      const cosigner = bitcoin.Psbt.fromHex(params.transaction.psbtHex);
+      paths.forEach((path, index) => {
+        if (!isSwap || index !== 0) signFixtureInput(cosigner, 1, index, path);
+      });
+      const signed = submitted.combine(LedgerPeerPsbt.fromHex(cosigner.toHex()));
       expect(
         signed.validateSignaturesOfAllInputs((key, hash, sig) => ecdsaVerify(sig, hash, key)),
       ).toBe(true);

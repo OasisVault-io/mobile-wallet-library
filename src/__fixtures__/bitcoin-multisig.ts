@@ -75,3 +75,36 @@ export function signFixtureInput(psbt: bitcoin.Psbt, signer: number, index: numb
   const key = fixtureKey(signer, path);
   psbt.signInput(index, { publicKey: key.publicKey!, sign: (hash) => key.sign(hash) });
 }
+
+export function multisigSwapFixture({
+  changePath = "1/4",
+  memo = "=|lifi0123abc",
+  includeMemo = true,
+  includeChange = true,
+  memoValue = 0n,
+  duplicateMemo = false,
+  duplicateRecipient = false,
+} = {}) {
+  const { psbt: ordinary, multisig } = multisigFixture(
+    ["1/3", "0/15"],
+    includeChange ? changePath : undefined,
+  );
+  const psbt = new bitcoin.Psbt();
+  ordinary.txInputs.forEach((input, index) => {
+    psbt.addInput({ ...input, ...ordinary.data.inputs[index] });
+  });
+  const [recipient, change] = ordinary.txOutputs;
+  if (change) psbt.addOutput({ script: change.script, value: change.value - memoValue });
+  if (includeMemo) {
+    const script = bitcoin.script.compile([bitcoin.opcodes.OP_RETURN, Buffer.from(memo)]);
+    psbt.addOutput({ script, value: memoValue });
+    if (duplicateMemo) psbt.addOutput({ script, value: 0n });
+  }
+  psbt.addOutput(recipient!);
+  if (duplicateRecipient) psbt.addOutput({ ...recipient!, value: 0n });
+  psbt.addUnknownKeyValToOutput(0, {
+    key: Uint8Array.of(0xfc, 1, 0x78, 0),
+    value: Uint8Array.of(7),
+  });
+  return { psbt, multisig: { ...multisig, swap: includeMemo ? { memo } : {} } };
+}
