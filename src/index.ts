@@ -1,5 +1,7 @@
 import "./bitcoinjs-lib";
 
+export type { BitcoinMultisigApproval, BitcoinMultisigKeyOrigin } from "./bitcoin-multisig";
+
 export {
   createMobileWallet,
   type BitcoinAddressType,
