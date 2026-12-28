@@ -1,4 +1,5 @@
 declare module "secp256k1" {
+  export function publicKeyVerify(publicKey: Uint8Array): boolean;
   export function ecdsaVerify(
     signature: Uint8Array,
     message: Uint8Array,
