@@ -53,4 +53,5 @@ export {
   type LedgerDiscoveryOptions,
   type LedgerSessionState,
   type LedgerSessionStatus,
+  type LedgerSpeculosConfig,
 } from "./ledger/ledger";

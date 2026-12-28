@@ -7,11 +7,13 @@ import {
   type DeviceSessionId,
   type DiscoveredDevice,
   DeviceManagementKitBuilder,
+  DeviceModelId,
   DeviceStatus,
   ConsoleLogger,
   OpenAppDeviceAction,
 } from "@ledgerhq/device-management-kit";
 import { RNBleTransportFactory } from "@ledgerhq/device-transport-kit-react-native-ble";
+import { speculosTransportFactory } from "@ledgerhq/device-transport-kit-speculos";
 import { BehaviorSubject, type Observable, type Subscription } from "rxjs";
 import { PermissionsAndroid, Platform } from "react-native";
 import { BleManager, State } from "react-native-ble-plx";
@@ -22,6 +24,16 @@ import {
 import { createLedgerEthereumClient } from "./ethereum";
 
 export type { BitcoinSigner, LedgerBitcoinTransactionParams } from "./bitcoin";
+
+/** Configuration that routes Ledger traffic to a Speculos emulator instead of Bluetooth. */
+export type LedgerSpeculosConfig = {
+  /** Base URL of the Speculos HTTP API, e.g. `http://127.0.0.1:5050`. */
+  url: string;
+  /** Emulated device model. Defaults to `DeviceModelId.STAX`. */
+  model?: DeviceModelId;
+  /** Optional bearer token for authenticated Speculos APIs. */
+  bearerToken?: string;
+};
 
 /** Progress state emitted while a Ledger device action is running. */
 export type LedgerActionState = {
@@ -70,6 +82,31 @@ const BLUETOOTH_RESET_ERROR_MESSAGE =
   "Bluetooth connection was reset. Please try scanning again.";
 const LEDGER_DISCONNECTED_ERROR_MESSAGE =
   "Ledger disconnected. Reconnect to continue.";
+const DEFAULT_SPECULOS_MODEL = DeviceModelId.STAX;
+
+const resolveSpeculosModel = (value?: string): DeviceModelId => {
+  const models = Object.values(DeviceModelId) as string[];
+
+  if (value && models.includes(value)) {
+    return value as DeviceModelId;
+  }
+
+  return DEFAULT_SPECULOS_MODEL;
+};
+
+const getSpeculosConfigFromEnv = (): LedgerSpeculosConfig | null => {
+  const url = process.env.EXPO_PUBLIC_LEDGER_SPECULOS_URL;
+
+  if (!url) {
+    return null;
+  }
+
+  return {
+    url,
+    model: resolveSpeculosModel(process.env.EXPO_PUBLIC_LEDGER_SPECULOS_MODEL),
+    bearerToken: process.env.EXPO_PUBLIC_LEDGER_SPECULOS_BEARER_TOKEN || undefined,
+  };
+};
 const initialLedgerSessionState: LedgerSessionState = {
   device: null,
   error: null,
@@ -95,6 +132,7 @@ class LedgerService {
   private stateSubscription: Subscription | null = null;
   private currentSessionId: DeviceSessionId | null = null;
   private dmkInstance: DeviceManagementKit | null = null;
+  private speculosConfigOverride: LedgerSpeculosConfig | null | undefined;
   private discoveryRunId = 0;
   private isDisconnecting = false;
   private sessionStateSubject = new BehaviorSubject<LedgerSessionState>(
@@ -118,11 +156,40 @@ class LedgerService {
       this.waitForLedgerAction(action, options),
   });
 
+  private getSpeculosConfig(): LedgerSpeculosConfig | null {
+    return this.speculosConfigOverride !== undefined
+      ? this.speculosConfigOverride
+      : getSpeculosConfigFromEnv();
+  }
+
+  /**
+   * Routes Ledger traffic to a Speculos emulator, or back to Bluetooth when
+   * `null` is passed. Resets the current DMK instance so the next call uses
+   * the new transport.
+   */
+  public configureSpeculos(config: LedgerSpeculosConfig | null) {
+    this.speculosConfigOverride = config;
+    this.resetDmk();
+  }
+
   private createDmk(): DeviceManagementKit {
-    return new DeviceManagementKitBuilder()
-      .addTransport(RNBleTransportFactory)
-      .addLogger(new ConsoleLogger())
-      .build();
+    const builder = new DeviceManagementKitBuilder();
+    const speculosConfig = this.getSpeculosConfig();
+
+    if (speculosConfig) {
+      builder.addTransport(
+        speculosTransportFactory(
+          speculosConfig.url,
+          false,
+          speculosConfig.model ?? DEFAULT_SPECULOS_MODEL,
+          speculosConfig.bearerToken ? { bearerToken: speculosConfig.bearerToken } : undefined,
+        ),
+      );
+    } else {
+      builder.addTransport(RNBleTransportFactory);
+    }
+
+    return builder.addLogger(new ConsoleLogger()).build();
   }
 
   private resetDmk() {
@@ -483,6 +550,20 @@ class LedgerService {
 
     this.setSessionState("discovering");
 
+    if (this.getSpeculosConfig()) {
+      const dmk = this.getDmk();
+
+      if (runId !== this.discoveryRunId) {
+        return;
+      }
+
+      this.subscribeToDiscoveredDevices(dmk, runId, {
+        onDevicesFound,
+        onError,
+      });
+      return;
+    }
+
     // Warm the DMK BLE transport early on iOS so the underlying manager can
     // finish its own initialization before discovery starts.
     if (Platform.OS === "ios") {
@@ -533,6 +614,17 @@ class LedgerService {
       return;
     }
 
+    this.subscribeToDiscoveredDevices(dmk, runId, {
+      onDevicesFound,
+      onError,
+    });
+  }
+
+  private subscribeToDiscoveredDevices(
+    dmk: DeviceManagementKit,
+    runId: number,
+    { onDevicesFound, onError }: LedgerDiscoveryOptions,
+  ) {
     this.discoverySubscription = dmk.listenToAvailableDevices({}).subscribe({
       next: (devices: DiscoveredDevice[]) => {
         if (runId !== this.discoveryRunId) {
