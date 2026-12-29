@@ -1,9 +1,12 @@
 import { Buffer } from "buffer";
 import { Psbt as BackendPsbt } from "bitcoinjs-lib";
+import * as bitcoin from "bitcoinjs-lib-v7";
 import { ecdsaVerify } from "secp256k1";
 import { expect, it, vi } from "vitest";
 import {
   baseDerivationPath,
+  layerSwapFixture,
+  layerSwapMemo,
   mnemonics,
   multisigCases,
   multisigFixture,
@@ -178,4 +181,119 @@ it.each([
       multisig: { ...multisig, swap },
     }),
   ).rejects.toThrow(/Bitcoin multisig/);
+});
+
+it("signs an approved LayerSwap Taproot swap with a 21-byte binary memo, change and provider fee outputs", async () => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const { psbt, multisig } = layerSwapFixture();
+  expect(psbt.txOutputs).toHaveLength(5);
+  expect(Buffer.from(layerSwapMemo.slice(4), "hex")).toHaveLength(21);
+  expect(multisig.swap.memo).toBe(layerSwapMemo);
+  const signedHex = await wallet.signPsbt({
+    psbtHex: psbt.toHex(),
+    inputDerivationPaths: "1/3,0/15",
+    multisig,
+  });
+
+  const original = BackendPsbt.fromHex(psbt.toHex());
+  const signed = BackendPsbt.fromHex(signedHex);
+  expect(signed.txOutputs).toEqual(original.txOutputs);
+  expect(signed.data.outputs).toEqual(original.data.outputs);
+  expect(
+    signed.validateSignaturesOfAllInputs((key, hash, sig) => ecdsaVerify(sig, hash, key)),
+  ).toBe(true);
+});
+
+it("signs a LayerSwap Taproot swap with a UTF-8 tracking memo and provider fee outputs", async () => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const memo = "=|lifi0123abc";
+  const { psbt, multisig } = layerSwapFixture({ memo });
+  const signedHex = await wallet.signPsbt({
+    psbtHex: psbt.toHex(),
+    inputDerivationPaths: "1/3,0/15",
+    multisig,
+  });
+  expect(BackendPsbt.fromHex(signedHex).txOutputs).toEqual(
+    BackendPsbt.fromHex(psbt.toHex()).txOutputs,
+  );
+});
+
+it.each([
+  { name: "an invalid hex memo", options: { memo: `hex:${"00".repeat(21)}` } },
+  {
+    name: "a tampered provider fee total",
+    options: { fromAmount: 190_001n, depositValue: 180_000n },
+  },
+  {
+    name: "more than two provider fee outputs",
+    options: { feeOutputs: [6_000n, 2_000n, 2_000n] },
+  },
+  {
+    name: "a missing change output",
+    options: { includeChange: false, fromAmount: 199_000n },
+  },
+  { name: "a duplicate deposit", options: { duplicateDeposit: true } },
+])("rejects a LayerSwap Taproot swap with $name", async ({ options }) => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const { psbt, multisig } = layerSwapFixture(options);
+  await expect(
+    wallet.signPsbt({
+      psbtHex: psbt.toHex(),
+      inputDerivationPaths: "1/3,0/15",
+      multisig,
+    }),
+  ).rejects.toThrow(/Bitcoin multisig/);
+});
+
+it("signs a small LayerSwap Taproot swap whose dust-clamped provider fees exceed the approved amount", async () => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const p2sh = bitcoin.payments.p2sh({ hash: new Uint8Array(20).fill(0x60) }).output!;
+  const { psbt, multisig } = layerSwapFixture({
+    fromAmount: 10_000n,
+    depositValue: 9_875n,
+    feeOutputs: [294n, { value: 540n, script: p2sh }],
+  });
+  const signedHex = await wallet.signPsbt({
+    psbtHex: psbt.toHex(),
+    inputDerivationPaths: "1/3,0/15",
+    multisig,
+  });
+  expect(BackendPsbt.fromHex(signedHex).txOutputs).toEqual(
+    BackendPsbt.fromHex(psbt.toHex()).txOutputs,
+  );
+});
+
+it("rejects a small LayerSwap Taproot swap with a tampered dust provider fee", async () => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const p2sh = bitcoin.payments.p2sh({ hash: new Uint8Array(20).fill(0x60) }).output!;
+  const { psbt, multisig } = layerSwapFixture({
+    fromAmount: 10_000n,
+    depositValue: 9_875n,
+    feeOutputs: [300n, { value: 540n, script: p2sh }],
+  });
+  await expect(
+    wallet.signPsbt({
+      psbtHex: psbt.toHex(),
+      inputDerivationPaths: "1/3,0/15",
+      multisig,
+    }),
+  ).rejects.toThrow(/Bitcoin multisig/);
+});
+
+it.each([
+  ["a testnet Taproot address", "tb1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqp3mvzv"],
+  [
+    "an invalid Taproot x-only key",
+    "bc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpqqenm",
+  ],
+])("rejects a recipient with %s", async (_, address) => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const { psbt, multisig } = layerSwapFixture();
+  await expect(
+    wallet.signPsbt({
+      psbtHex: psbt.toHex(),
+      inputDerivationPaths: "1/3,0/15",
+      multisig: { ...multisig, recipient: { ...multisig.recipient, address } },
+    }),
+  ).rejects.toThrow();
 });

@@ -1,6 +1,7 @@
 import { HDKey } from "@scure/bip32";
 import * as bitcoin from "bitcoinjs-lib-v7";
 import { Buffer } from "buffer";
+import * as secp256k1 from "secp256k1";
 
 /** Public key origin from the original vault policy. */
 export type BitcoinMultisigKeyOrigin = {
@@ -41,17 +42,93 @@ function isVaultPath(path: string) {
   return /^[01]\/(0|[1-9]\d*)$/.test(path) && Number(path.slice(2)) < 0x80000000;
 }
 
-function getSwapChangeIndex(
+function decodeTaprootAddress(address: string) {
+  let decoded: bitcoin.address.Bech32Result;
+  try {
+    decoded = bitcoin.address.fromBech32(address);
+  } catch {
+    return undefined;
+  }
+  if (
+    decoded.prefix !== bitcoin.networks.bitcoin.bech32 ||
+    decoded.version !== 1 ||
+    decoded.data.length !== 32 ||
+    !secp256k1.publicKeyVerify(Buffer.concat([Buffer.from([0x02]), decoded.data]))
+  ) {
+    return undefined;
+  }
+  return decoded.data;
+}
+
+function recipientToOutputScript(address: string) {
+  try {
+    return bitcoin.address.toOutputScript(address);
+  } catch (error) {
+    // bitcoinjs-lib v7 compiles Bech32m v1 (Taproot) outputs through its ECC library.
+    // Hermes has no WASM tiny-secp256k1, so verify the x-only key and compile it directly.
+    const pubkey = decodeTaprootAddress(address);
+    if (pubkey === undefined) throw error;
+    return bitcoin.script.compile([bitcoin.opcodes.OP_1, pubkey]);
+  }
+}
+
+function dustFloorForScript(script: Uint8Array): bigint | undefined {
+  if (script.length === 22 && script[0] === 0x00 && script[1] === 0x14) return 294n;
+  if (
+    script.length === 34 &&
+    ((script[0] === 0x00 && script[1] === 0x20) || (script[0] === 0x51 && script[1] === 0x20))
+  ) {
+    return 330n;
+  }
+  if (script.length === 23 && script[0] === 0xa9) return 540n;
+  if (script.length === 25 && script[0] === 0x76 && script[1] === 0xa9) return 546n;
+  return undefined;
+}
+
+function matchesApprovedSwapAmount(
+  depositValue: bigint,
+  amountSats: bigint,
+  providerFeeOutputs: readonly { script: Uint8Array; value: bigint }[],
+) {
+  if (depositValue <= 0n || depositValue > amountSats) return false;
+  let providerFeeTotal = 0n;
+  let nonClampedFeeTotal = 0n;
+  for (const output of providerFeeOutputs) {
+    providerFeeTotal += output.value;
+    if (output.value !== dustFloorForScript(output.script)) nonClampedFeeTotal += output.value;
+  }
+  if (nonClampedFeeTotal === providerFeeTotal) {
+    return depositValue + providerFeeTotal === amountSats;
+  }
+  return (
+    depositValue + nonClampedFeeTotal <= amountSats && depositValue + providerFeeTotal >= amountSats
+  );
+}
+
+function getSwapTrackingMemoBytes(memo: unknown) {
+  if (memo === undefined) return undefined;
+  if (typeof memo === "string") {
+    if (/^=\|lifi[0-9a-f]+$/i.test(memo)) return Buffer.from(memo, "utf8");
+    if (/^hex:[0-9a-f]{42}$/i.test(memo)) {
+      const bytes = Buffer.from(memo.slice(4), "hex");
+      if (/^[0-9a-f]{7};=\|lifi[\s\S]{7}$/.test(bytes.toString("latin1"))) return bytes;
+    }
+  }
+  throw new Error("Invalid approved Bitcoin multisig swap tracking memo");
+}
+
+function getSwapOutputs(
   outputs: bitcoin.Psbt["txOutputs"],
   recipientIndex: number,
+  recipientScript: Uint8Array,
   memo: string | undefined,
+  changeScript: Uint8Array | undefined,
 ) {
-  if (memo !== undefined && (typeof memo !== "string" || !/^=\|lifi[0-9a-f]+$/i.test(memo))) {
-    throw new Error("Invalid approved Bitcoin multisig swap tracking memo");
-  }
-  const memoBytes = memo === undefined ? undefined : Buffer.from(memo);
+  const memoBytes = getSwapTrackingMemoBytes(memo);
   let memoFound = false;
   let changeIndex: number | undefined;
+  let providerFeeCount = 0;
+  const providerFeeOutputs: { script: Uint8Array; value: bigint }[] = [];
   for (const [index, output] of outputs.entries()) {
     if (index === recipientIndex) continue;
     if (output.script[0] === bitcoin.opcodes.OP_RETURN) {
@@ -70,15 +147,28 @@ function getSwapChangeIndex(
       memoFound = true;
       continue;
     }
-    if (changeIndex !== undefined || matchScript(output.script, outputs[recipientIndex]!.script)) {
+    if (changeScript !== undefined && matchScript(output.script, changeScript)) {
+      if (changeIndex !== undefined) throw new Error("Unexpected Bitcoin multisig swap output");
+      changeIndex = index;
+      continue;
+    }
+    if (
+      providerFeeCount >= 2 ||
+      output.value <= 0n ||
+      matchScript(output.script, recipientScript)
+    ) {
       throw new Error("Unexpected Bitcoin multisig swap output");
     }
-    changeIndex = index;
+    providerFeeCount += 1;
+    providerFeeOutputs.push({ script: output.script, value: output.value });
   }
   if (memoBytes && !memoFound) {
     throw new Error("Missing approved Bitcoin multisig swap tracking memo output");
   }
-  return changeIndex;
+  if (changeScript !== undefined && changeIndex === undefined) {
+    throw new Error("Bitcoin multisig change does not match the approved vault path");
+  }
+  return { changeIndex, providerFeeOutputs };
 }
 
 export function verifyBitcoinMultisigPayment(
@@ -178,7 +268,9 @@ export function verifyBitcoinMultisigPayment(
   });
 
   const outputs = psbt.txOutputs;
-  const recipientScript = bitcoin.address.toOutputScript(recipient.address);
+  const recipientScript = recipientToOutputScript(recipient.address);
+  const expectedChange =
+    swap !== undefined && changePath !== undefined ? derivePayment(changePath) : undefined;
   const recipientIndex =
     swap === undefined
       ? 0
@@ -186,9 +278,25 @@ export function verifyBitcoinMultisigPayment(
   const destination = outputs[recipientIndex];
   if (
     recipient.amountSats <= 0n ||
-    destination?.value !== recipient.amountSats ||
+    destination === undefined ||
+    destination.value <= 0n ||
     !matchScript(destination.script, recipientScript)
   ) {
+    throw new Error("Bitcoin multisig recipient or amount mismatch");
+  }
+  const swapOutputs =
+    swap === undefined
+      ? undefined
+      : getSwapOutputs(outputs, recipientIndex, recipientScript, swap.memo, expectedChange?.script);
+  const paidToRecipient =
+    swapOutputs === undefined
+      ? destination.value === recipient.amountSats
+      : matchesApprovedSwapAmount(
+          destination.value,
+          recipient.amountSats,
+          swapOutputs.providerFeeOutputs,
+        );
+  if (!paidToRecipient) {
     throw new Error("Bitcoin multisig recipient or amount mismatch");
   }
   if (feeSats < 0n || total - outputs.reduce((sum, output) => sum + output.value, 0n) !== feeSats) {
@@ -198,18 +306,14 @@ export function verifyBitcoinMultisigPayment(
     throw new Error("Unexpected number of Bitcoin multisig outputs");
   }
   const changeIndex =
-    swap === undefined
-      ? changePath === undefined
-        ? undefined
-        : 1
-      : getSwapChangeIndex(outputs, recipientIndex, swap.memo);
+    swap === undefined ? (changePath === undefined ? undefined : 1) : swapOutputs!.changeIndex;
   if (changeIndex === undefined && changePath === undefined) {
     return { inputs };
   }
   if (changeIndex === undefined || changePath === undefined) {
     throw new Error("Bitcoin multisig change does not match the approved vault path");
   }
-  const change = derivePayment(changePath);
+  const change = expectedChange ?? derivePayment(changePath);
   const changeOutput = outputs[changeIndex]!;
   if (!matchScript(changeOutput.script, change.script) || changeOutput.value <= 0n) {
     throw new Error("Bitcoin multisig change does not match the approved vault path");
