@@ -14,7 +14,8 @@ import {
 } from "@ledgerhq/device-management-kit";
 import { RNBleTransportFactory } from "@ledgerhq/device-transport-kit-react-native-ble";
 import { speculosTransportFactory } from "@ledgerhq/device-transport-kit-speculos";
-import { BehaviorSubject, type Observable, type Subscription } from "rxjs";
+import { BehaviorSubject, firstValueFrom, type Observable, type Subscription } from "rxjs";
+import { filter, take } from "rxjs/operators";
 import { PermissionsAndroid, Platform } from "react-native";
 import { BleManager, State } from "react-native-ble-plx";
 import {
@@ -25,10 +26,19 @@ import { createLedgerEthereumClient } from "./ethereum";
 
 export type { BitcoinSigner, LedgerBitcoinTransactionParams } from "./bitcoin";
 
+/** Chain whose Ledger app selects a dedicated Speculos emulator instance. */
+export type LedgerSpeculosChain = "bitcoin" | "ethereum";
+
 /** Configuration that routes Ledger traffic to a Speculos emulator instead of Bluetooth. */
 export type LedgerSpeculosConfig = {
   /** Base URL of the Speculos HTTP API, e.g. `http://127.0.0.1:5050`. */
   url: string;
+  /**
+   * Optional per-chain Speculos URLs. When a chain is configured with a URL
+   * different from the active one, the service reconnects to that emulator
+   * before opening the chain's app or running a chain-scoped action.
+   */
+  chainUrls?: Partial<Record<LedgerSpeculosChain, string>>;
   /** Emulated device model. Defaults to `DeviceModelId.STAX`. */
   model?: DeviceModelId;
   /** Optional bearer token for authenticated Speculos APIs. */
@@ -94,8 +104,29 @@ const resolveSpeculosModel = (value?: string): DeviceModelId => {
   return DEFAULT_SPECULOS_MODEL;
 };
 
+const SPECULOS_DEVICE_ID = "SpeculosID";
+
+const getSpeculosChainForApp = (appName: string): LedgerSpeculosChain | null => {
+  const normalized = appName.trim().toLowerCase();
+
+  if (normalized === "bitcoin") {
+    return "bitcoin";
+  }
+
+  if (normalized === "ethereum") {
+    return "ethereum";
+  }
+
+  return null;
+};
+
 const getSpeculosConfigFromEnv = (): LedgerSpeculosConfig | null => {
-  const url = process.env.EXPO_PUBLIC_LEDGER_SPECULOS_URL;
+  const legacyUrl = process.env.EXPO_PUBLIC_LEDGER_SPECULOS_URL;
+  const btcUrl = process.env.EXPO_PUBLIC_LEDGER_SPECULOS_BTC_URL || legacyUrl;
+  const ethUrl = process.env.EXPO_PUBLIC_LEDGER_SPECULOS_ETH_URL || legacyUrl;
+  // Initial discovery URL: the legacy single URL when set, otherwise the
+  // Bitcoin emulator and finally Ethereum's.
+  const url = legacyUrl || btcUrl || ethUrl;
 
   if (!url) {
     return null;
@@ -103,6 +134,10 @@ const getSpeculosConfigFromEnv = (): LedgerSpeculosConfig | null => {
 
   return {
     url,
+    chainUrls: {
+      bitcoin: btcUrl ?? url,
+      ethereum: ethUrl ?? url,
+    },
     model: resolveSpeculosModel(process.env.EXPO_PUBLIC_LEDGER_SPECULOS_MODEL),
     bearerToken: process.env.EXPO_PUBLIC_LEDGER_SPECULOS_BEARER_TOKEN || undefined,
   };
@@ -133,6 +168,7 @@ class LedgerService {
   private currentSessionId: DeviceSessionId | null = null;
   private dmkInstance: DeviceManagementKit | null = null;
   private speculosConfigOverride: LedgerSpeculosConfig | null | undefined;
+  private speculosTargetUrl: string | null = null;
   private discoveryRunId = 0;
   private isDisconnecting = false;
   private sessionStateSubject = new BehaviorSubject<LedgerSessionState>(
@@ -157,9 +193,20 @@ class LedgerService {
   });
 
   private getSpeculosConfig(): LedgerSpeculosConfig | null {
-    return this.speculosConfigOverride !== undefined
-      ? this.speculosConfigOverride
-      : getSpeculosConfigFromEnv();
+    const base =
+      this.speculosConfigOverride !== undefined
+        ? this.speculosConfigOverride
+        : getSpeculosConfigFromEnv();
+
+    if (!base) {
+      return null;
+    }
+
+    if (!this.speculosTargetUrl || this.speculosTargetUrl === base.url) {
+      return base;
+    }
+
+    return { ...base, url: this.speculosTargetUrl };
   }
 
   /**
@@ -169,7 +216,94 @@ class LedgerService {
    */
   public configureSpeculos(config: LedgerSpeculosConfig | null) {
     this.speculosConfigOverride = config;
+    this.speculosTargetUrl = null;
     this.resetDmk();
+  }
+
+  private getSpeculosChainUrl(
+    config: LedgerSpeculosConfig,
+    chain: LedgerSpeculosChain,
+  ): string {
+    return config.chainUrls?.[chain] ?? config.url;
+  }
+
+  /**
+   * Ensures the Speculos transport talks to the emulator serving `chain`.
+   * When per-chain URLs are configured and differ from the active one, the
+   * current session is torn down and reconnected to the synthetic
+   * `SpeculosID` device exposed by the chain's Speculos instance.
+   */
+  private async ensureSpeculosChain(chain: LedgerSpeculosChain): Promise<void> {
+    const config = this.getSpeculosConfig();
+
+    if (!config) {
+      return;
+    }
+
+    const chainUrl = this.getSpeculosChainUrl(config, chain);
+
+    if (chainUrl === config.url) {
+      return;
+    }
+
+    if (!this.currentSessionId) {
+      return;
+    }
+
+    await this.reconnectSpeculos(chainUrl);
+  }
+
+  private async reconnectSpeculos(url: string): Promise<void> {
+    this.clearStateSubscription();
+    this.clearDiscoverySubscription();
+
+    const sessionId = this.currentSessionId;
+    const dmk = this.dmkInstance;
+
+    this.currentSessionId = null;
+    this.sessionDevice = null;
+
+    try {
+      if (sessionId && dmk) {
+        await dmk.disconnect({ sessionId });
+      }
+    } catch (error) {
+      console.error(error);
+    }
+
+    this.speculosTargetUrl = url;
+    this.resetDmk();
+
+    const nextDmk = this.getDmk();
+    const devices = await firstValueFrom(
+      nextDmk
+        .listenToAvailableDevices({})
+        .pipe(filter((found: DiscoveredDevice[]) => found.length > 0), take(1)),
+    );
+    const device =
+      devices.find((candidate: DiscoveredDevice) => candidate.id === SPECULOS_DEVICE_ID) ??
+      devices[0];
+
+    if (!device) {
+      throw new Error(`No Speculos device found at ${url}`);
+    }
+
+    try {
+      this.currentSessionId = await nextDmk.connect({ device });
+      const connectedDevice = nextDmk.getConnectedDevice({
+        sessionId: this.currentSessionId,
+      });
+
+      this.sessionDevice = connectedDevice;
+      this.setSessionState("connected", { device: connectedDevice });
+      this.stateSubscription = this.monitorDeviceState(this.currentSessionId);
+    } catch (error) {
+      this.currentSessionId = null;
+      this.sessionDevice = null;
+      this.resetDmk();
+      this.setSessionState("error", { error: this.toError(error) });
+      throw this.toError(error);
+    }
   }
 
   private createDmk(): DeviceManagementKit {
@@ -529,6 +663,7 @@ class LedgerService {
     } catch (error) {
       console.error(error);
     } finally {
+      this.speculosTargetUrl = null;
       this.resetDmk();
       this.setSessionState("idle");
       this.isDisconnecting = false;
@@ -686,6 +821,12 @@ class LedgerService {
     appName: string,
     options: LedgerActionOptions = {},
   ): Promise<void> {
+    const speculosChain = getSpeculosChainForApp(appName);
+
+    if (speculosChain) {
+      await this.ensureSpeculosChain(speculosChain);
+    }
+
     if (!this.currentSessionId) {
       throw new Error("No Ledger device connected");
     }
@@ -745,16 +886,19 @@ class LedgerService {
 
   /** Reads the default Bitcoin account extended public key from Ledger. */
   public async getBitcoinExtendedPublicKey(options: LedgerActionOptions = {}) {
+    await this.ensureSpeculosChain("bitcoin");
     return this.bitcoinLedger.getExtendedPublicKey(options);
   }
 
   /** Reads the Bitcoin master fingerprint from Ledger as a hex string. */
   public async getBitcoinMasterFingerprint(options: LedgerActionOptions = {}) {
+    await this.ensureSpeculosChain("bitcoin");
     return this.bitcoinLedger.getMasterFingerprint(options);
   }
 
   /** Reads the default Ethereum address from Ledger. */
   public async getEthereumAddress(options: LedgerActionOptions = {}) {
+    await this.ensureSpeculosChain("ethereum");
     return this.ethereumLedger.getAddress(options);
   }
 
@@ -764,6 +908,7 @@ class LedgerService {
     derivationPath: string,
     options: LedgerActionOptions = {},
   ) {
+    await this.ensureSpeculosChain("bitcoin");
     return this.bitcoinLedger.signMessage(message, derivationPath, options);
   }
 
@@ -772,6 +917,7 @@ class LedgerService {
     message: string | Uint8Array,
     options: LedgerActionOptions = {},
   ) {
+    await this.ensureSpeculosChain("ethereum");
     return this.ethereumLedger.signMessage(message, options);
   }
 
@@ -780,6 +926,7 @@ class LedgerService {
     transaction: string | Uint8Array,
     options: LedgerActionOptions = {},
   ) {
+    await this.ensureSpeculosChain("ethereum");
     return this.ethereumLedger.signTransaction(transaction, options);
   }
 
@@ -788,6 +935,7 @@ class LedgerService {
     params: LedgerBitcoinTransactionParams,
     options: LedgerActionOptions = {},
   ) {
+    await this.ensureSpeculosChain("bitcoin");
     return this.bitcoinLedger.signTransaction(params, options);
   }
 

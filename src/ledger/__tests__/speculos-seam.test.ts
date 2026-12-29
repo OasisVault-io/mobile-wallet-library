@@ -1,5 +1,6 @@
-import { DeviceModelId } from "@ledgerhq/device-management-kit";
-import { of } from "rxjs";
+import { DeviceActionStatus, DeviceModelId } from "@ledgerhq/device-management-kit";
+import { asapScheduler, of } from "rxjs";
+import { observeOn } from "rxjs/operators";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => {
@@ -110,10 +111,14 @@ vi.mock("react-native-ble-plx", () => ({
 }));
 
 const SPECULOS_URL = "http://127.0.0.1:5050";
+const SPECULOS_BTC_URL = "http://127.0.0.1:5050";
+const SPECULOS_ETH_URL = "http://127.0.0.1:5051";
 const discoveredDevices = [{ id: "SpeculosID", name: "Speculos" }] as any;
 
 const ENV_KEYS = [
   "EXPO_PUBLIC_LEDGER_SPECULOS_URL",
+  "EXPO_PUBLIC_LEDGER_SPECULOS_BTC_URL",
+  "EXPO_PUBLIC_LEDGER_SPECULOS_ETH_URL",
   "EXPO_PUBLIC_LEDGER_SPECULOS_MODEL",
   "EXPO_PUBLIC_LEDGER_SPECULOS_BEARER_TOKEN",
 ] as const;
@@ -140,6 +145,13 @@ describe("ledgerService Speculos seam", () => {
     mocks.transports.length = 0;
     mocks.loggers.length = 0;
     mocks.dmk.listenToAvailableDevices.mockReturnValue(of(discoveredDevices));
+    mocks.dmk.connect.mockResolvedValue("session-1");
+    mocks.dmk.disconnect.mockResolvedValue(undefined);
+    mocks.dmk.getConnectedDevice.mockReturnValue({ id: "SpeculosID", name: "Speculos" });
+    mocks.dmk.executeDeviceAction.mockReturnValue({
+      observable: of({ status: DeviceActionStatus.Completed }).pipe(observeOn(asapScheduler)),
+      cancel: vi.fn(),
+    });
     mocks.dmk.close.mockReset();
     mocks.bleManagerOnStateChange.mockImplementation((callback: (state: string) => void) => {
       queueMicrotask(() => callback("PoweredOn"));
@@ -244,5 +256,81 @@ describe("ledgerService Speculos seam", () => {
     expect(mocks.transports).toEqual([mocks.bleTransportFactory]);
     expect(mocks.bleManagerCtor).toHaveBeenCalled();
     expect(mocks.speculosTransportFactory).toHaveBeenCalledTimes(1);
+  }, 15000);
+
+  it("switches Speculos URL per chain when opening Bitcoin and Ethereum apps", async () => {
+    process.env.EXPO_PUBLIC_LEDGER_SPECULOS_BTC_URL = SPECULOS_BTC_URL;
+    process.env.EXPO_PUBLIC_LEDGER_SPECULOS_ETH_URL = SPECULOS_ETH_URL;
+    const service = await loadLedgerService();
+    const onDevicesFound = vi.fn();
+
+    await service.startDiscovery({ onDevicesFound });
+    expect(mocks.speculosTransportFactory).toHaveBeenCalledWith(
+      SPECULOS_BTC_URL,
+      false,
+      DeviceModelId.STAX,
+      undefined,
+    );
+    expect(onDevicesFound).toHaveBeenCalledWith(discoveredDevices);
+
+    await service.connect(discoveredDevices[0]);
+
+    await service.openApp("Ethereum");
+    expect(mocks.speculosTransportFactory).toHaveBeenLastCalledWith(
+      SPECULOS_ETH_URL,
+      false,
+      DeviceModelId.STAX,
+      undefined,
+    );
+    expect(mocks.dmk.disconnect).toHaveBeenCalledWith({ sessionId: "session-1" });
+    expect(mocks.dmk.connect).toHaveBeenCalledTimes(2);
+    expect(mocks.dmk.executeDeviceAction).toHaveBeenCalledTimes(1);
+
+    await service.openApp("Bitcoin");
+    expect(mocks.speculosTransportFactory).toHaveBeenLastCalledWith(
+      SPECULOS_BTC_URL,
+      false,
+      DeviceModelId.STAX,
+      undefined,
+    );
+    expect(mocks.dmk.connect).toHaveBeenCalledTimes(3);
+    expect(mocks.dmk.executeDeviceAction).toHaveBeenCalledTimes(2);
+
+    // Same chain again does not reconnect.
+    await service.openApp("Bitcoin");
+    expect(mocks.dmk.connect).toHaveBeenCalledTimes(3);
+    expect(mocks.dmk.executeDeviceAction).toHaveBeenCalledTimes(3);
+  }, 15000);
+
+  it("falls back to EXPO_PUBLIC_LEDGER_SPECULOS_URL for any chain without its own URL", async () => {
+    process.env.EXPO_PUBLIC_LEDGER_SPECULOS_URL = SPECULOS_URL;
+    process.env.EXPO_PUBLIC_LEDGER_SPECULOS_ETH_URL = SPECULOS_ETH_URL;
+    const service = await loadLedgerService();
+
+    await service.startDiscovery();
+    expect(mocks.speculosTransportFactory).toHaveBeenCalledWith(
+      SPECULOS_URL,
+      false,
+      DeviceModelId.STAX,
+      undefined,
+    );
+
+    await service.connect(discoveredDevices[0]);
+    await service.openApp("Bitcoin");
+    expect(mocks.dmk.connect).toHaveBeenCalledTimes(1);
+    expect(mocks.speculosTransportFactory).not.toHaveBeenCalledWith(
+      SPECULOS_ETH_URL,
+      false,
+      DeviceModelId.STAX,
+      undefined,
+    );
+
+    await service.openApp("Ethereum");
+    expect(mocks.speculosTransportFactory).toHaveBeenLastCalledWith(
+      SPECULOS_ETH_URL,
+      false,
+      DeviceModelId.STAX,
+      undefined,
+    );
   }, 15000);
 });
