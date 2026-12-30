@@ -2,6 +2,7 @@ import { type TransactionRequest } from "ethers";
 import { generateMnemonic, validateMnemonic } from "../utils";
 import { createBitcoinMobileWallet } from "./bitcoin";
 import { createEthereumMobileWallet } from "./ethereum";
+import type { BitcoinMultisigApproval } from "../bitcoin-multisig";
 import type { HDKey } from "@scure/bip32";
 
 /** Supported mainnet chains for mnemonic-based mobile wallets. */
@@ -148,6 +149,8 @@ export interface BitcoinSignPsbtOptions {
   inputDerivationPaths: string | string[];
   /** Base derivation path used to resolve relative input paths. */
   baseDerivationPath?: string;
+  /** Required by callers approving a rotated Bitcoin multisig payment. */
+  multisig?: BitcoinMultisigApproval;
 }
 
 /** Options for deriving a Bitcoin HD child key. */

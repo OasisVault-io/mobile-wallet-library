@@ -2,6 +2,15 @@ import { Buffer } from "buffer";
 import { HDKey } from "@scure/bip32";
 import * as bitcoin from "bitcoinjs-lib-v7";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Psbt as LedgerPeerPsbt } from "bitcoinjs-lib";
+import { ecdsaVerify } from "secp256k1";
+import {
+  fixtureKey,
+  multisigCases,
+  multisigFixture,
+  multisigSwapFixture,
+  signFixtureInput,
+} from "../../__fixtures__/bitcoin-multisig";
 import { createLedgerBitcoinClient } from "../bitcoin";
 
 const signerMocks = vi.hoisted(() => ({
@@ -11,6 +20,7 @@ const signerMocks = vi.hoisted(() => ({
   signer: {
     getExtendedPublicKey: vi.fn(),
     getMasterFingerprint: vi.fn(),
+    getWalletAddress: vi.fn(),
     registerWallet: vi.fn(),
     signMessage: vi.fn(),
     signPsbt: vi.fn(),
@@ -92,7 +102,7 @@ const createPsbtFixture = () => {
 
 describe("createLedgerBitcoinClient", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     signerMocks.build.mockReturnValue(signerMocks.signer);
     signerMocks.SignerBtcBuilder.mockImplementation(function SignerBtcBuilder() {
       return {
@@ -277,5 +287,173 @@ describe("createLedgerBitcoinClient", () => {
     expect(Buffer.from(partialSignature?.signature ?? []).toString("hex")).toBe(
       fixture.partialSignature.toString("hex"),
     );
+  });
+
+  function multisigParams(paths: string[], changePath?: string, isSwap = false) {
+    const { psbt, multisig } = isSwap
+      ? multisigSwapFixture({ changePath })
+      : multisigFixture(paths, changePath);
+    return {
+      transaction: { psbtHex: psbt.toHex(), derivationPaths: paths.join(",") },
+      signer: { ...multisig.signers[0]!, id: "signer", signerId: "ledger", policyHmac: null },
+      wallet: {
+        label: "Vault",
+        policy: "sh(wsh(sortedmulti(2,@0/**,@1/**,@2/**)))",
+        signers: multisig.signers,
+      },
+      multisig,
+    };
+  }
+
+  it.each([
+    ...multisigCases.map((entry) => ({ ...entry, isSwap: false, changeIndex: 1 })),
+    {
+      name: "swap with a non-first deposit",
+      paths: ["1/3", "0/15"],
+      changePath: "1/4",
+      isSwap: true,
+      changeIndex: 0,
+    },
+  ])(
+    "preserves the submitted proposal maps and assembles a Ledger quorum for $name",
+    async ({ paths, changePath, isSwap, changeIndex }) => {
+      const { client } = createClient();
+      const params = multisigParams(paths, changePath, isSwap);
+      const proposal = bitcoin.Psbt.fromHex(params.transaction.psbtHex);
+      if (isSwap) signFixtureInput(proposal, 1, 0, paths[0]!);
+      params.transaction.psbtHex = proposal.toHex();
+      const registeredWallet = { id: "registered-wallet" };
+      const changeAddress = proposal.txOutputs[changeIndex]?.address;
+      signerMocks.signer.getWalletAddress.mockReturnValue({ output: { address: changeAddress } });
+      signerMocks.signer.registerWallet.mockReturnValue({ output: registeredWallet });
+      signerMocks.signer.signPsbt.mockImplementation((_wallet, payload: string) => {
+        const devicePsbt = bitcoin.Psbt.fromBase64(payload);
+        return {
+          output: paths.map((path, inputIndex) => {
+            signFixtureInput(devicePsbt, 0, inputIndex, path);
+            const signature = devicePsbt.data.inputs[inputIndex]!.partialSig!.at(-1)!;
+            return { inputIndex, ...signature };
+          }),
+        };
+      });
+
+      const result = await client.signTransaction(params);
+      if (changePath) {
+        expect(signerMocks.signer.getWalletAddress).toHaveBeenCalledWith(
+          registeredWallet,
+          Number(changePath.slice(2)),
+          { checkOnDevice: true, change: changePath.startsWith("1/") },
+        );
+      } else {
+        expect(signerMocks.signer.getWalletAddress).not.toHaveBeenCalled();
+      }
+      const devicePsbt = LedgerPeerPsbt.fromBase64(signerMocks.signer.signPsbt.mock.calls[0]![1]);
+      expect(
+        devicePsbt.data.inputs.map((input) => input.bip32Derivation?.map((item) => item.path)),
+      ).toEqual(paths.map((path) => Array(3).fill(`m/49'/0'/0'/${path}`)));
+      expect(
+        devicePsbt.data.inputs.map(({ nonWitnessUtxo }) => nonWitnessUtxo?.toString("hex")),
+      ).toEqual(params.multisig.previousTransactions);
+      expect(
+        devicePsbt.data.outputs.map(({ bip32Derivation }) =>
+          bip32Derivation?.map(({ path }) => path),
+        ),
+      ).toEqual(
+        proposal.txOutputs.map((_, index) =>
+          changePath && index === changeIndex
+            ? Array(3).fill(`m/49'/0'/0'/${changePath}`)
+            : undefined,
+        ),
+      );
+
+      const original = LedgerPeerPsbt.fromHex(params.transaction.psbtHex);
+      const submitted = LedgerPeerPsbt.fromHex(result);
+      expect(submitted.data.outputs).toEqual(original.data.outputs);
+      expect(submitted.txOutputs).toEqual(original.txOutputs);
+      expect(submitted.data.inputs.map(({ partialSig: _partialSig, ...input }) => input)).toEqual(
+        original.data.inputs.map(({ partialSig: _partialSig, ...input }) => input),
+      );
+      expect(
+        submitted.data.inputs.map(({ partialSig }) => partialSig?.map(({ pubkey }) => pubkey)),
+      ).toEqual(
+        paths.map((path, index) => [
+          ...(original.data.inputs[index]!.partialSig ?? []).map(({ pubkey }) => pubkey),
+          Buffer.from(fixtureKey(0, path).publicKey!),
+        ]),
+      );
+      const cosigner = bitcoin.Psbt.fromHex(params.transaction.psbtHex);
+      paths.forEach((path, index) => {
+        if (!isSwap || index !== 0) signFixtureInput(cosigner, 1, index, path);
+      });
+      const signed = submitted.combine(LedgerPeerPsbt.fromHex(cosigner.toHex()));
+      expect(
+        signed.validateSignaturesOfAllInputs((key, hash, sig) => ecdsaVerify(sig, hash, key)),
+      ).toBe(true);
+      signed.finalizeAllInputs();
+      expect(signed.getFee()).toBe(1000);
+      expect(signed.extractTransaction().outs).toEqual(
+        devicePsbt.txOutputs.map(({ script, value }) => ({ script, value })),
+      );
+    },
+  );
+
+  it.each(["wrong policy", "wrong change", "wrong amount", "wrong derivation metadata"])(
+    "rejects %s before asking the Ledger to register or sign",
+    async (variant) => {
+      const { client } = createClient();
+      const params = multisigParams(["0/15", "1/3"], "1/4");
+      if (variant === "wrong policy")
+        params.wallet.policy = "sh(wsh(sortedmulti(1,@0/**,@1/**,@2/**)))";
+      if (variant === "wrong change") params.multisig.changePath = "0/4";
+      if (variant === "wrong amount") params.multisig.recipient.amountSats += 1n;
+      if (variant === "wrong derivation metadata") {
+        const psbt = bitcoin.Psbt.fromHex(params.transaction.psbtHex);
+        const key = params.signer;
+        psbt.updateOutput(1, {
+          bip32Derivation: [
+            {
+              masterFingerprint: Buffer.from(key.masterFingerprint, "hex"),
+              pubkey: fixtureKey(0, "1/4").publicKey!,
+              path: `${key.baseDerivationPath}/1/5`,
+            },
+          ],
+        });
+        params.transaction.psbtHex = psbt.toHex();
+      }
+      await expect(client.signTransaction(params)).rejects.toThrow(/policy|change|recipient/);
+      expect(signerMocks.signer.registerWallet).not.toHaveBeenCalled();
+      expect(signerMocks.signer.signPsbt).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a signature returned for the expected key over a different payment", async () => {
+    const { client } = createClient();
+    const paths = ["0/15"];
+    const params = multisigParams(paths, "1/4");
+    const approved = bitcoin.Psbt.fromHex(params.transaction.psbtHex);
+    signerMocks.signer.getWalletAddress.mockReturnValue({
+      output: { address: approved.txOutputs[1]!.address },
+    });
+    const other = multisigFixture(paths, "1/5").psbt;
+    signFixtureInput(other, 0, 0, paths[0]!);
+    signerMocks.signer.registerWallet.mockReturnValue({ output: {} });
+    signerMocks.signer.signPsbt.mockReturnValue({
+      output: [{ inputIndex: 0, ...other.data.inputs[0]!.partialSig![0] }],
+    });
+    await expect(client.signTransaction(params)).rejects.toThrow(
+      "Invalid Ledger Bitcoin multisig signature",
+    );
+  });
+
+  it("rejects a change address mismatch reported by the device before asking for a signature", async () => {
+    const { client } = createClient();
+    const paths = ["0/15"];
+    const params = multisigParams(paths, "0/16");
+    signerMocks.signer.registerWallet.mockReturnValue({ output: {} });
+    signerMocks.signer.getWalletAddress.mockReturnValue({
+      output: { address: multisigFixture(paths, "1/16").psbt.txOutputs[1]!.address },
+    });
+    await expect(client.signTransaction(params)).rejects.toThrow(/Ledger change address/);
+    expect(signerMocks.signer.signPsbt).not.toHaveBeenCalled();
   });
 });
