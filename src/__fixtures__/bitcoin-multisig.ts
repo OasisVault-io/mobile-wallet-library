@@ -137,9 +137,10 @@ export function layerSwapFixture({
   psbtMemo = memo,
   includeMemo = true,
   memoValue = 0n,
-  feeOutputs = [6_000n, 4_000n] as readonly LayerSwapFeeOutput[],
+  feeOutputs = [5_000n, 4_000n] as readonly LayerSwapFeeOutput[],
   fromAmount,
   depositValue,
+  depositAmountSats,
   duplicateDeposit = false,
 }: {
   changePath?: string | null;
@@ -151,6 +152,7 @@ export function layerSwapFixture({
   feeOutputs?: readonly LayerSwapFeeOutput[];
   fromAmount?: bigint;
   depositValue?: bigint;
+  depositAmountSats?: bigint;
   duplicateDeposit?: boolean;
 } = {}) {
   const approvedChangePath = changePath ?? undefined;
@@ -199,7 +201,10 @@ export function layerSwapFixture({
       recipient: { address: layerSwapRecipient, amountSats },
       feeSats,
       changePath: approvedChangePath,
-      swap: memo === undefined ? {} : { memo },
+      swap: {
+        ...(memo !== undefined && { memo }),
+        ...(depositAmountSats !== undefined && { depositAmountSats }),
+      },
     },
   };
 }

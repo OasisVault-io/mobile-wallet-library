@@ -23,7 +23,7 @@ export type BitcoinMultisigApproval = {
   /** Proposal-pinned 0/index or 1/index, absent for a payment without change. */
   changePath?: string;
   /** Set for a verified Bitcoin source swap. Supply the approved tracking memo when present. */
-  swap?: { memo?: string };
+  swap?: { memo?: string; depositAmountSats?: bigint };
 };
 
 export function sameKeyOrigin(a: BitcoinMultisigKeyOrigin, b: BitcoinMultisigKeyOrigin) {
@@ -80,17 +80,41 @@ function dustFloorForScript(script: Uint8Array): bigint | undefined {
   ) {
     return 330n;
   }
-  if (script.length === 23 && script[0] === 0xa9) return 540n;
-  if (script.length === 25 && script[0] === 0x76 && script[1] === 0xa9) return 546n;
+  if (script.length === 23 && script[0] === 0xa9 && script[1] === 0x14 && script[22] === 0x87) {
+    return 540n;
+  }
+  if (
+    script.length === 25 &&
+    script[0] === 0x76 &&
+    script[1] === 0xa9 &&
+    script[2] === 0x14 &&
+    script[23] === 0x88 &&
+    script[24] === 0xac
+  ) {
+    return 546n;
+  }
   return undefined;
 }
+
+const MAX_SWAP_PROVIDER_FEE_BPS = 500n;
 
 function matchesApprovedSwapAmount(
   depositValue: bigint,
   amountSats: bigint,
   providerFeeOutputs: readonly { script: Uint8Array; value: bigint }[],
+  depositAmountSats: bigint | undefined,
 ) {
-  if (depositValue <= 0n || depositValue > amountSats) return false;
+  if (
+    depositAmountSats !== undefined &&
+    (depositAmountSats <= 0n ||
+      depositAmountSats > amountSats ||
+      depositValue !== depositAmountSats)
+  ) {
+    return false;
+  }
+  if (providerFeeOutputs.length === 0) return depositValue === amountSats;
+  if (depositValue <= 0n || depositValue >= amountSats) return false;
+  if ((amountSats - depositValue) * 10_000n > amountSats * MAX_SWAP_PROVIDER_FEE_BPS) return false;
   let providerFeeTotal = 0n;
   let nonClampedFeeTotal = 0n;
   for (const output of providerFeeOutputs) {
@@ -178,7 +202,13 @@ export function verifyBitcoinMultisigPayment(
 ) {
   const { signers, threshold, previousTransactions, recipient, feeSats, changePath, swap } =
     approval;
-  if (swap !== undefined && (!swap || typeof swap !== "object" || Array.isArray(swap))) {
+  if (
+    swap !== undefined &&
+    (!swap ||
+      typeof swap !== "object" ||
+      Array.isArray(swap) ||
+      (swap.depositAmountSats !== undefined && typeof swap.depositAmountSats !== "bigint"))
+  ) {
     throw new Error("Invalid Bitcoin multisig swap approval");
   }
   if (
@@ -295,6 +325,7 @@ export function verifyBitcoinMultisigPayment(
           destination.value,
           recipient.amountSats,
           swapOutputs.providerFeeOutputs,
+          swap!.depositAmountSats,
         );
   if (!paidToRecipient) {
     throw new Error("Bitcoin multisig recipient or amount mismatch");

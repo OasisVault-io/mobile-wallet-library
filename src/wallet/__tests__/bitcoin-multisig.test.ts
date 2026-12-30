@@ -280,6 +280,98 @@ it("rejects a small LayerSwap Taproot swap with a tampered dust provider fee", a
   ).rejects.toThrow(/Bitcoin multisig/);
 });
 
+it("signs a small LayerSwap swap with a matching approved deposit amount", async () => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const p2sh = bitcoin.payments.p2sh({ hash: new Uint8Array(20).fill(0x60) }).output!;
+  const { psbt, multisig } = layerSwapFixture({
+    fromAmount: 10_000n,
+    depositValue: 9_875n,
+    depositAmountSats: 9_875n,
+    feeOutputs: [294n, { value: 540n, script: p2sh }],
+  });
+  const signedHex = await wallet.signPsbt({
+    psbtHex: psbt.toHex(),
+    inputDerivationPaths: "1/3,0/15",
+    multisig,
+  });
+  expect(BackendPsbt.fromHex(signedHex).txOutputs).toEqual(
+    BackendPsbt.fromHex(psbt.toHex()).txOutputs,
+  );
+});
+
+it.each([
+  {
+    name: "a deposit drain of 1 satoshi with the remainder as a provider fee",
+    options: { depositValue: 1n, feeOutputs: [9_999n] },
+  },
+  {
+    name: "a deposit equal to the approved amount plus a P2PKH dust output",
+    options: {
+      depositValue: 10_000n,
+      depositAmountSats: 10_000n,
+      feeOutputs: [
+        {
+          value: 546n,
+          script: bitcoin.payments.p2pkh({ hash: new Uint8Array(20).fill(0x70) }).output!,
+        },
+      ],
+    },
+  },
+  {
+    name: "a mismatched approved deposit amount",
+    options: {
+      depositValue: 9_875n,
+      depositAmountSats: 9_000n,
+      feeOutputs: [
+        294n,
+        {
+          value: 540n,
+          script: bitcoin.payments.p2sh({ hash: new Uint8Array(20).fill(0x60) }).output!,
+        },
+      ],
+    },
+  },
+  {
+    name: "a malformed P2SH provider fee script",
+    options: {
+      depositValue: 9_875n,
+      feeOutputs: [
+        294n,
+        {
+          value: 540n,
+          script: Uint8Array.from([0xa9, 0x14, ...new Uint8Array(19).fill(1), 0x88]),
+        },
+      ],
+    },
+  },
+  {
+    name: "a malformed P2PKH provider fee script",
+    options: {
+      depositValue: 9_875n,
+      feeOutputs: [
+        294n,
+        {
+          value: 546n,
+          script: Uint8Array.from([0x76, 0xa9, 0x14, ...new Uint8Array(20).fill(1), 0x88, 0xad]),
+        },
+      ],
+    },
+  },
+])("rejects a LayerSwap swap with $name", async ({ options }) => {
+  const { wallet } = await createMobileWallet({ chain: "bitcoin", mnemonic: mnemonics[0]! });
+  const { psbt, multisig } = layerSwapFixture({
+    fromAmount: 10_000n,
+    ...options,
+  });
+  await expect(
+    wallet.signPsbt({
+      psbtHex: psbt.toHex(),
+      inputDerivationPaths: "1/3,0/15",
+      multisig,
+    }),
+  ).rejects.toThrow(/Bitcoin multisig/);
+});
+
 it.each([
   ["a testnet Taproot address", "tb1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqp3mvzv"],
   [
