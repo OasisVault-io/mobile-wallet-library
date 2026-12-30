@@ -106,6 +106,42 @@ const resolveSpeculosModel = (value?: string): DeviceModelId => {
 
 const SPECULOS_DEVICE_ID = "SpeculosID";
 
+const LOOPBACK_SPECULOS_HOSTNAMES = new Set([
+  "127.0.0.1",
+  "localhost",
+  "::1",
+  "[::1]",
+]);
+
+/**
+ * Returns true when `rawUrl` is a well-formed http(s) URL that targets a
+ * loopback host without embedded credentials.
+ */
+export function isValidLoopbackSpeculosUrl(rawUrl: string): boolean {
+  let parsed: URL;
+
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+
+  if (parsed.username || parsed.password) {
+    return false;
+  }
+
+  return LOOPBACK_SPECULOS_HOSTNAMES.has(parsed.hostname.toLowerCase());
+}
+
+/** Returns true when the Expo app environment is explicitly production. */
+export function isProductionAppEnv(): boolean {
+  return process.env.EXPO_PUBLIC_APP_ENV === "production";
+}
+
 const getSpeculosChainForApp = (appName: string): LedgerSpeculosChain | null => {
   const normalized = appName.trim().toLowerCase();
 
@@ -121,6 +157,10 @@ const getSpeculosChainForApp = (appName: string): LedgerSpeculosChain | null => 
 };
 
 const getSpeculosConfigFromEnv = (): LedgerSpeculosConfig | null => {
+  if (isProductionAppEnv()) {
+    return null;
+  }
+
   const legacyUrl = process.env.EXPO_PUBLIC_LEDGER_SPECULOS_URL;
   const btcUrl = process.env.EXPO_PUBLIC_LEDGER_SPECULOS_BTC_URL || legacyUrl;
   const ethUrl = process.env.EXPO_PUBLIC_LEDGER_SPECULOS_ETH_URL || legacyUrl;
@@ -129,6 +169,14 @@ const getSpeculosConfigFromEnv = (): LedgerSpeculosConfig | null => {
   const url = legacyUrl || btcUrl || ethUrl;
 
   if (!url) {
+    return null;
+  }
+
+  const candidateUrls = [url, btcUrl, ethUrl].filter(
+    (candidate): candidate is string => Boolean(candidate),
+  );
+
+  if (candidateUrls.some((candidate) => !isValidLoopbackSpeculosUrl(candidate))) {
     return null;
   }
 
@@ -215,8 +263,32 @@ class LedgerService {
    * the new transport.
    */
   public configureSpeculos(config: LedgerSpeculosConfig | null) {
+    if (config !== null) {
+      if (isProductionAppEnv()) {
+        throw new Error("Speculos configuration is not allowed in production");
+      }
+
+      const urls = [
+        config.url,
+        ...Object.values(config.chainUrls ?? {}).filter(
+          (candidate): candidate is string => candidate !== undefined,
+        ),
+      ];
+
+      for (const candidate of urls) {
+        if (!isValidLoopbackSpeculosUrl(candidate)) {
+          throw new Error(`Invalid Speculos URL: ${candidate}`);
+        }
+      }
+    }
+
     this.speculosConfigOverride = config;
     this.speculosTargetUrl = null;
+    this.clearDiscoverySubscription();
+    this.clearStateSubscription();
+    this.currentSessionId = null;
+    this.sessionDevice = null;
+    this.setSessionState("idle");
     this.resetDmk();
   }
 

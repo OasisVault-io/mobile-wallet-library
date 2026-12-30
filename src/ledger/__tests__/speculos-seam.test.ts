@@ -116,6 +116,7 @@ const SPECULOS_ETH_URL = "http://127.0.0.1:5051";
 const discoveredDevices = [{ id: "SpeculosID", name: "Speculos" }] as any;
 
 const ENV_KEYS = [
+  "EXPO_PUBLIC_APP_ENV",
   "EXPO_PUBLIC_LEDGER_SPECULOS_URL",
   "EXPO_PUBLIC_LEDGER_SPECULOS_BTC_URL",
   "EXPO_PUBLIC_LEDGER_SPECULOS_ETH_URL",
@@ -333,4 +334,102 @@ describe("ledgerService Speculos seam", () => {
       undefined,
     );
   }, 15000);
+
+  it("refuses env auto-activation and configureSpeculos in production", async () => {
+    process.env.EXPO_PUBLIC_APP_ENV = "production";
+    process.env.EXPO_PUBLIC_LEDGER_SPECULOS_URL = SPECULOS_URL;
+    const service = await loadLedgerService();
+    const onDevicesFound = vi.fn();
+
+    expect(() => service.configureSpeculos({ url: SPECULOS_URL })).toThrow(Error);
+    expect(() =>
+      service.configureSpeculos({
+        url: SPECULOS_URL,
+        chainUrls: { bitcoin: SPECULOS_BTC_URL },
+      }),
+    ).toThrow(Error);
+
+    await runBleDiscovery(service, { onDevicesFound });
+
+    expect(mocks.speculosTransportFactory).not.toHaveBeenCalled();
+    expect(mocks.transports).toEqual([mocks.bleTransportFactory]);
+    expect(mocks.bleManagerCtor).toHaveBeenCalled();
+    expect(onDevicesFound).toHaveBeenCalledWith(discoveredDevices);
+  }, 15000);
+
+  it.each([
+    "http://10.0.0.5:5050",
+    "https://evil.com",
+    "http://user:pass@127.0.0.1:5050",
+    "http://127.0.0.1@evil.com",
+  ])("rejects non-loopback Speculos URL from env: %s", async (badUrl) => {
+    process.env.EXPO_PUBLIC_LEDGER_SPECULOS_URL = badUrl;
+    const service = await loadLedgerService();
+    const onDevicesFound = vi.fn();
+
+    await runBleDiscovery(service, { onDevicesFound });
+
+    expect(mocks.speculosTransportFactory).not.toHaveBeenCalled();
+    expect(mocks.transports).toEqual([mocks.bleTransportFactory]);
+    expect(mocks.bleManagerCtor).toHaveBeenCalled();
+    expect(onDevicesFound).toHaveBeenCalledWith(discoveredDevices);
+  }, 15000);
+
+  it.each([
+    "http://10.0.0.5:5050",
+    "https://evil.com",
+    "http://user:pass@127.0.0.1:5050",
+    "http://127.0.0.1@evil.com",
+  ])("rejects non-loopback Speculos URL in configureSpeculos: %s", async (badUrl) => {
+    const service = await loadLedgerService();
+
+    expect(() => service.configureSpeculos({ url: badUrl })).toThrow(Error);
+    expect(() =>
+      service.configureSpeculos({
+        url: SPECULOS_URL,
+        chainUrls: { ethereum: badUrl },
+      }),
+    ).toThrow(Error);
+
+    const onDevicesFound = vi.fn();
+    await runBleDiscovery(service, { onDevicesFound });
+
+    expect(mocks.speculosTransportFactory).not.toHaveBeenCalled();
+    expect(mocks.transports).toEqual([mocks.bleTransportFactory]);
+  }, 15000);
+
+  it.each(["http://127.0.0.1:5050", "https://localhost:5050"])(
+    "accepts valid loopback Speculos URL via env and configureSpeculos: %s",
+    async (validUrl) => {
+      process.env.EXPO_PUBLIC_LEDGER_SPECULOS_URL = validUrl;
+      const service = await loadLedgerService();
+      const onDevicesFound = vi.fn();
+
+      await service.startDiscovery({ onDevicesFound });
+
+      expect(mocks.speculosTransportFactory).toHaveBeenCalledWith(
+        validUrl,
+        false,
+        DeviceModelId.STAX,
+        undefined,
+      );
+      expect(mocks.transports).toEqual([{ kind: "speculos-transport" }]);
+      expect(mocks.bleManagerCtor).not.toHaveBeenCalled();
+      expect(onDevicesFound).toHaveBeenCalledWith(discoveredDevices);
+
+      expect(() => service.configureSpeculos({ url: validUrl })).not.toThrow();
+      expect(service.getSessionState().status).toBe("idle");
+
+      mocks.transports.length = 0;
+      await service.startDiscovery();
+      expect(mocks.speculosTransportFactory).toHaveBeenLastCalledWith(
+        validUrl,
+        false,
+        DeviceModelId.STAX,
+        undefined,
+      );
+      expect(mocks.transports).toEqual([{ kind: "speculos-transport" }]);
+    },
+    15000,
+  );
 });
