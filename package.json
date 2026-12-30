@@ -1,6 +1,6 @@
 {
   "name": "@oasisvault/mobile-wallet-library",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "description": "Library that allows the creation of multisig wallets in BTC and ETH ",
   "keywords": [
     "android",
